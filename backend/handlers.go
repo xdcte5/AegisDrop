@@ -176,11 +176,13 @@ func (s *server) commitVault(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if v.Status == statusActive {
-		return apiError{http.StatusConflict, "vault is already committed"}
-	}
-	if v.Status != statusPending || v.ExpiresAt <= time.Now().Unix() {
+	if v.Status == statusRevoked || v.ExpiresAt <= time.Now().Unix() {
 		return errGone
+	}
+	// The uploader may be repeating a commit whose response was lost.
+	if v.Status == statusActive {
+		s.writeShareLink(w, v.ID, v.ExpiresAt)
+		return nil
 	}
 	size, err := s.files.size(r.Context(), id)
 	if errors.Is(err, errNotUploaded) {
@@ -197,11 +199,15 @@ func (s *server) commitVault(w http.ResponseWriter, r *http.Request) error {
 	if err := s.vaults.activate(r.Context(), id, now, expiresAt); err != nil {
 		return err
 	}
+	s.writeShareLink(w, id, expiresAt)
+	return nil
+}
+
+func (s *server) writeShareLink(w http.ResponseWriter, id string, expiresAt int64) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"share_url":  s.publicURL + "/d/" + id,
 		"expires_at": expiresAt,
 	})
-	return nil
 }
 
 func (s *server) showVault(w http.ResponseWriter, r *http.Request) error {

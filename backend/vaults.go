@@ -133,6 +133,10 @@ func (s *vaultStore) update(ctx context.Context, id, set, condition string, valu
 		ExpressionAttributeNames:            map[string]string{"#status": "status"},
 		ExpressionAttributeValues:           values,
 		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+	}, func(o *dynamodb.Options) {
+		// If only the response was lost, the update has already happened. An
+		// SDK retry would count a second download.
+		o.Retryer = aws.NopRetryer{}
 	})
 	var failed *types.ConditionalCheckFailedException
 	if errors.As(err, &failed) {

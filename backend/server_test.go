@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,9 +31,9 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func newTestServer(t *testing.T) (*server, *httptest.Server) {
+func newTestServer(t *testing.T, opts ...func(*config.LoadOptions) error) (*server, *httptest.Server) {
 	t.Helper()
-	cfg, err := config.LoadDefaultConfig(t.Context())
+	cfg, err := config.LoadDefaultConfig(t.Context(), opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,6 +209,62 @@ func race[T comparable](n int, f func() T) map[T]int {
 	return counts
 }
 
+// dropUpdate lets every UpdateItem reach DynamoDB but loses the first response,
+// as a network fault would.
+type dropUpdate struct{ dropped atomic.Bool }
+
+func (d *dropUpdate) Do(r *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultClient.Do(r)
+	if err == nil && strings.HasSuffix(r.Header.Get("X-Amz-Target"), ".UpdateItem") && d.dropped.CompareAndSwap(false, true) {
+		resp.Body.Close()
+		return nil, io.ErrUnexpectedEOF
+	}
+	return resp, err
+}
+
+func TestLostDatabaseResponse(t *testing.T) {
+	t.Parallel()
+	_, ts := newTestServer(t)
+
+	t.Run("download costs one use", func(t *testing.T) {
+		id, vaultURL := activeVault(t, ts, 10, "")
+		_, faulty := newTestServer(t, config.WithHTTPClient(&dropUpdate{}))
+		wantStatus(t, "download", call(t, "POST", faulty.URL+"/api/v1/vaults/"+id+"/download", "", struct{}{}).status, 500)
+		if r := call(t, "GET", vaultURL, "", nil); r.Remaining != 9 {
+			t.Errorf("remaining_downloads = %d, want 9", r.Remaining)
+		}
+	})
+
+	t.Run("commit can be repeated", func(t *testing.T) {
+		v := createVault(t, ts.URL+"/api/v1/vaults", 1, "")
+		wantStatus(t, "upload", put(t, v.UploadURL, content), 200)
+		_, faulty := newTestServer(t, config.WithHTTPClient(&dropUpdate{}))
+		commit := faulty.URL + "/api/v1/vaults/" + v.VaultID + "/commit"
+		wantStatus(t, "commit", call(t, "POST", commit, testKey, nil).status, 500)
+		wantStatus(t, "repeated commit", call(t, "POST", commit, testKey, nil).status, 200)
+	})
+}
+
+func TestRepeatedCommitKeepsExpiry(t *testing.T) {
+	t.Parallel()
+	s, ts := newTestServer(t)
+	commit := func(expiresAt int64) (string, reply) {
+		v := vault{ID: newVaultID(), Status: statusActive, MaxDownloads: 1, TTLSeconds: 3600, ExpiresAt: expiresAt}
+		if err := s.vaults.create(t.Context(), v); err != nil {
+			t.Fatal(err)
+		}
+		return v.ID, call(t, "POST", ts.URL+"/api/v1/vaults/"+v.ID+"/commit", testKey, nil)
+	}
+	now := time.Now().Unix()
+	id, r := commit(now + 100)
+	wantStatus(t, "commit of an active vault", r.status, 200)
+	if r.ExpiresAt != now+100 || r.ShareURL != "http://vault.test/d/"+id {
+		t.Errorf("got expires_at %d and share_url %q, want the original expiry %d and link", r.ExpiresAt, r.ShareURL, now+100)
+	}
+	_, r = commit(now - 1)
+	wantStatus(t, "commit of an expired vault", r.status, 410)
+}
+
 func TestExpiredVaultIsGone(t *testing.T) {
 	t.Parallel()
 	s, ts := newTestServer(t)
@@ -290,7 +347,6 @@ func TestUploadIsBoundToSizeAndWrittenOnce(t *testing.T) {
 	wantStatus(t, "upload", put(t, v.UploadURL, content), 200)
 	wantStatus(t, "second upload", put(t, v.UploadURL, "HELLO VAULT"), 412)
 	wantStatus(t, "commit", call(t, "POST", commit, testKey, nil).status, 200)
-	wantStatus(t, "second commit", call(t, "POST", commit, testKey, nil).status, 409)
 }
 
 func TestCommitChecksStoredSize(t *testing.T) {
