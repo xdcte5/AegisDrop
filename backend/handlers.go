@@ -18,11 +18,12 @@ import (
 )
 
 const (
-	maxFileBytes    = 500 << 20
-	maxDownloads    = 10
-	maxPassphrase   = 72 // bcrypt ignores anything longer
-	pendingLifetime = 15 * time.Minute
-	minTTLSeconds   = 60
+	maxFileBytes  = 500 << 20
+	maxDownloads  = 10
+	maxPassphrase = 72 // bcrypt ignores anything longer
+	minTTLSeconds = 60
+	// Must outlast a slow upload: 500 MiB in an hour needs about 1.2 Mbit/s.
+	pendingLifetime = time.Hour
 	// The S3 lifecycle rule deletes objects after 7 days, counted from upload.
 	// Staying a day below it means a live vault never loses its file.
 	maxTTLSeconds = 6 * 24 * 60 * 60
