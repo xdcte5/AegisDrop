@@ -58,6 +58,7 @@ type reply struct {
 	DownloadURL string `json:"download_url"`
 	Filename    string `json:"filename"`
 	Remaining   int    `json:"remaining_downloads"`
+	NeedsPass   bool   `json:"requires_passphrase"`
 	ExpiresAt   int64  `json:"expires_at"`
 }
 
@@ -98,6 +99,7 @@ func put(t *testing.T, url, body string) int {
 		t.Fatal(err)
 	}
 	req.Header.Set("If-None-Match", "*")
+	req.Header.Set("Content-Type", "text/html")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -113,13 +115,17 @@ func wantStatus(t *testing.T, what string, got, want int) {
 	}
 }
 
-const content = "hello vault"
+const (
+	content = "hello vault"
+	// Differs from pendingLifetime, so the two cannot be mixed up unnoticed.
+	testTTL = 7200
+)
 
 func createVault(t *testing.T, api string, maxDownloads int, passphrase string) reply {
 	t.Helper()
 	r := call(t, "POST", api, testKey, createRequest{
 		Filename: "résumé 1.txt", SizeBytes: int64(len(content)),
-		TTLSeconds: 3600, MaxDownloads: maxDownloads, Passphrase: passphrase,
+		TTLSeconds: testTTL, MaxDownloads: maxDownloads, Passphrase: passphrase,
 	})
 	wantStatus(t, "create", r.status, 201)
 	return r
@@ -136,7 +142,21 @@ func activeVault(t *testing.T, ts *httptest.Server, maxDownloads int, passphrase
 	if c.ShareURL != "http://vault.test/d/"+v.VaultID {
 		t.Fatalf("share_url = %q", c.ShareURL)
 	}
+	if left := c.ExpiresAt - time.Now().Unix(); left < testTTL-10 || left > testTTL {
+		t.Fatalf("vault expires in %ds, want %d", left, testTTL)
+	}
 	return v.VaultID, api + "/" + v.VaultID
+}
+
+func wantURLLifetime(t *testing.T, signedURL, seconds string) {
+	t.Helper()
+	u, err := url.Parse(signedURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := u.Query().Get("X-Amz-Expires"); got != seconds {
+		t.Errorf("URL lifetime = %ss, want %ss", got, seconds)
+	}
 }
 
 func TestDownloadReturnsTheFile(t *testing.T) {
@@ -146,6 +166,7 @@ func TestDownloadReturnsTheFile(t *testing.T) {
 
 	d := call(t, "POST", vaultURL+"/download", "", struct{}{})
 	wantStatus(t, "download", d.status, 200)
+	wantURLLifetime(t, d.DownloadURL, "60")
 	resp, err := http.Get(d.DownloadURL)
 	if err != nil {
 		t.Fatal(err)
@@ -161,8 +182,12 @@ func TestDownloadReturnsTheFile(t *testing.T) {
 	if got := resp.Header.Get("Content-Disposition"); got != "attachment; filename*=utf-8''r%C3%A9sum%C3%A9%201.txt" {
 		t.Errorf("Content-Disposition = %q", got)
 	}
-	if r := call(t, "GET", vaultURL, "", nil); r.Remaining != 1 {
-		t.Errorf("remaining_downloads = %d, want 1", r.Remaining)
+	// Uploaded as text/html, which a browser would otherwise render.
+	if got := resp.Header.Get("Content-Type"); got != "application/octet-stream" {
+		t.Errorf("Content-Type = %q", got)
+	}
+	if r := call(t, "GET", vaultURL, "", nil); r.Remaining != 1 || r.NeedsPass {
+		t.Errorf("got remaining_downloads %d, requires_passphrase %t, want 1, false", r.Remaining, r.NeedsPass)
 	}
 }
 
@@ -278,6 +303,15 @@ func TestExpiredVaultIsGone(t *testing.T) {
 	if err := s.vaults.claimDownload(t.Context(), v.ID, time.Now()); !errors.Is(err, errGone) {
 		t.Errorf("claim: got %v, want errGone", err)
 	}
+
+	v.ID, v.Status = newVaultID(), statusPending
+	if err := s.vaults.create(t.Context(), v); err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, "commit", call(t, "POST", ts.URL+"/api/v1/vaults/"+v.ID+"/commit", testKey, nil).status, 410)
+	if err := s.vaults.activate(t.Context(), v.ID, time.Now(), time.Now().Unix()+60); !errors.Is(err, errGone) {
+		t.Errorf("activate: got %v, want errGone", err)
+	}
 }
 
 func TestRevoke(t *testing.T) {
@@ -295,6 +329,10 @@ func TestRevoke(t *testing.T) {
 	if err := s.vaults.activate(t.Context(), id, time.Now(), time.Now().Unix()+60); !errors.Is(err, errGone) {
 		t.Errorf("activate after revoke: got %v, want errGone", err)
 	}
+	// The same for a download.
+	if err := s.vaults.claimDownload(t.Context(), id, time.Now()); !errors.Is(err, errGone) {
+		t.Errorf("claim after revoke: got %v, want errGone", err)
+	}
 }
 
 func TestPassphrase(t *testing.T) {
@@ -306,8 +344,12 @@ func TestPassphrase(t *testing.T) {
 	}
 	wantStatus(t, "missing passphrase", try(""), 403)
 	wantStatus(t, "wrong passphrase", try("nope"), 403)
-	if r := call(t, "GET", vaultURL, "", nil); r.Remaining != 10 {
+	r := call(t, "GET", vaultURL, "", nil)
+	if r.Remaining != 10 {
 		t.Fatalf("wrong passphrase used up a download: %d left", r.Remaining)
+	}
+	if !r.NeedsPass {
+		t.Error("requires_passphrase = false for a vault with one")
 	}
 	wantStatus(t, "right passphrase", try("open sesame"), 200)
 
@@ -340,6 +382,7 @@ func TestUploadIsBoundToSizeAndWrittenOnce(t *testing.T) {
 	if got := u.Query().Get("X-Amz-SignedHeaders"); got != "content-length;host;if-none-match" {
 		t.Errorf("signed headers = %q", got)
 	}
+	wantURLLifetime(t, v.UploadURL, "300")
 
 	commit := api + "/" + v.VaultID + "/commit"
 	wantStatus(t, "commit before upload", call(t, "POST", commit, testKey, nil).status, 409)
@@ -404,5 +447,15 @@ func TestUnknownVaultIsNotFound(t *testing.T) {
 	wantStatus(t, "revoke", call(t, "DELETE", vaultURL, testKey, nil).status, 404)
 	if err := s.vaults.claimDownload(t.Context(), newVaultID(), time.Now()); !errors.Is(err, errNotFound) {
 		t.Errorf("claim: got %v, want errNotFound", err)
+	}
+}
+
+func TestInternalErrorsStayInternal(t *testing.T) {
+	t.Parallel()
+	s, ts := newTestServer(t)
+	s.vaults.table = "no-such-table"
+	r := call(t, "GET", ts.URL+"/api/v1/vaults/x", "", nil)
+	if r.status != 500 || r.Error != "internal error" {
+		t.Errorf("got %d %q, want 500 with no detail", r.status, r.Error)
 	}
 }
