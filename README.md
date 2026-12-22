@@ -46,7 +46,7 @@ Run the image with `BUCKET`, `TABLE`, `AWS_REGION`, `PUBLIC_URL`, `UPLOADER_API_
 
 ## Trade-offs
 
-- **The limit counts issued links, not downloads.** A presigned URL can be reused or passed on for 60 seconds. Counting real downloads would mean sending every file through the server.
+- **The limit counts issued download URLs, not downloads.** Each URL can be reused or passed on for 60 seconds, even if the vault expires in that time. Counting real downloads would mean sending every file through the server.
 - **The limit holds under concurrency** because DynamoDB checks and increments the counter in one conditional update.
 - **There is one uploader key and no accounts.** Anyone with the key can revoke any vault whose ID they know.
 
@@ -56,8 +56,9 @@ Run the image with `BUCKET`, `TABLE`, `AWS_REGION`, `PUBLIC_URL`, `UPLOADER_API_
 
 - Not yet run against real AWS. Signed headers, CORS and IAM were only tested on LocalStack, which does not enforce IAM here.
 - The CI workflow passes a linter but has never run on GitHub.
-- Passphrase attempts are limited in memory: per server process, and reset on restart. Someone with the link can lock others out for a minute at a time by guessing wrong.
+- One use can be lost. If DynamoDB counts a use but its reply never arrives, the recipient gets an error and no URL. The server does not retry, so one request never costs more than one use.
+- Files stay in S3 after a vault expires or is used up, until the lifecycle rule removes them, some time after 7 days. They cannot be downloaded through the server. Revoking deletes the file at once.
+- Passphrase attempts are limited to 5 a minute per vault, in memory: per server process, and reset on restart. Correct attempts made at the same moment count too, so 10 at once gave five downloads and five "too many attempts" errors. Someone with the link can also lock others out by guessing wrong.
 - The file name and size are visible to anyone with the link, before the passphrase.
 - The upload page can revoke only the link it has just created. After that, use `curl -X DELETE -H "Authorization: Bearer $KEY" HOST/api/v1/vaults/ID`.
-- Revoking does not cut off a download already in progress.
 - Files are limited to 500 MiB. They are not scanned or end-to-end encrypted.
