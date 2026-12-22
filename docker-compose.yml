@@ -1,0 +1,39 @@
+services:
+  aws:
+    # Later LocalStack releases need an account and auth token. 4.9 does not.
+    image: localstack/localstack:4.9
+    ports: ["127.0.0.1:4566:4566"]
+    environment:
+      SERVICES: s3,dynamodb
+      # init.sh must create the table in the region the app uses.
+      AWS_DEFAULT_REGION: ap-northeast-1
+      # Off by default, which would hide presigned URL mistakes.
+      S3_SKIP_SIGNATURE_VALIDATION: "0"
+    volumes:
+      - ./local/init.sh:/etc/localstack/init/ready.d/init.sh:ro
+    healthcheck:
+      test: awslocal dynamodb describe-time-to-live --table-name aegisdrop_vaults | grep -q ENABLED
+      interval: 3s
+      timeout: 10s
+      retries: 8
+    networks:
+      default:
+        # Presigned URLs embed the hostname. Browsers resolve *.localhost to
+        # this machine and the app container resolves this alias, so one
+        # address works for both.
+        aliases: [aws.localhost]
+
+  app:
+    build: .
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      UPLOADER_API_KEY: ${UPLOADER_API_KEY:?copy .env.example to .env and set it}
+      PUBLIC_URL: http://localhost:8080
+      BUCKET: aegisdrop
+      TABLE: aegisdrop_vaults
+      AWS_ENDPOINT_URL: http://aws.localhost:4566
+      AWS_REGION: ap-northeast-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    depends_on:
+      aws: { condition: service_healthy }

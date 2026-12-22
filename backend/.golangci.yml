@@ -1,0 +1,5 @@
+version: "2"
+linters:
+  exclusions:
+    # Allows unchecked Close and os.Setenv.
+    presets: [std-error-handling]
