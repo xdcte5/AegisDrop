@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -115,7 +114,7 @@ type createRequest struct {
 
 func (c createRequest) validate() error {
 	switch {
-	case c.Filename == "" || len(c.Filename) > 255 || !utf8.ValidString(c.Filename) || strings.ContainsFunc(c.Filename, unicode.IsControl):
+	case c.Filename == "" || len(c.Filename) > 255 || strings.ContainsFunc(c.Filename, unicode.IsControl):
 		return badRequest("filename must be 1 to 255 bytes with no control characters")
 	case c.SizeBytes < 1 || c.SizeBytes > maxFileBytes:
 		return badRequest(fmt.Sprintf("file size must be between 1 byte and %d MiB", maxFileBytes>>20))
@@ -146,7 +145,6 @@ func (s *server) createVault(w http.ResponseWriter, r *http.Request) error {
 		MaxDownloads: req.MaxDownloads,
 		TTLSeconds:   req.TTLSeconds,
 		ExpiresAt:    now.Add(pendingLifetime).Unix(),
-		CreatedAt:    now.Unix(),
 	}
 	if req.Passphrase != "" {
 		hash, err := bcrypt.GenerateFromPassword([]byte(req.Passphrase), bcrypt.DefaultCost)

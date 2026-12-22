@@ -36,7 +36,6 @@ type vault struct {
 	PassphraseHash []byte `dynamodbav:"passphrase_hash,omitempty"`
 	TTLSeconds     int64  `dynamodbav:"ttl_seconds"`
 	ExpiresAt      int64  `dynamodbav:"expires_at"`
-	CreatedAt      int64  `dynamodbav:"created_at"`
 }
 
 func (v vault) downloadable(now time.Time) bool {
@@ -58,9 +57,8 @@ func (s *vaultStore) create(ctx context.Context, v vault) error {
 		return fmt.Errorf("marshal vault: %w", err)
 	}
 	_, err = s.db.PutItem(ctx, &dynamodb.PutItemInput{
-		TableName:           &s.table,
-		Item:                item,
-		ConditionExpression: aws.String("attribute_not_exists(vault_id)"),
+		TableName: &s.table,
+		Item:      item,
 	})
 	if err != nil {
 		return fmt.Errorf("put vault: %w", err)

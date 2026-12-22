@@ -31,9 +31,6 @@ func newFileStore(cfg aws.Config, bucket string) *fileStore {
 		// A custom endpoint means the local emulator, which has no
 		// per-bucket hostnames.
 		o.UsePathStyle = o.BaseEndpoint != nil
-		// Otherwise the SDK presigns a checksum of the empty body it sees
-		// here, not of the file the browser will send.
-		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 	})
 	return &fileStore{s3: client, bucket: bucket}
 }
